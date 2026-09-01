@@ -16,6 +16,8 @@ type UpdateEvent struct {
 	Protocol  string // "tcp" 或 "udp"
 	InnerAddr string // 格式 "IP:Port"
 	OuterAddr string // 格式 "IP:Port"
+	Source    string // "upnp" 或 "stun"
+	Remove    bool   // 撤回之前发布的映射
 }
 
 // StatusManager 管理 NAT 映射状态，写入文件并执行 Hook
@@ -71,13 +73,24 @@ func (m *StatusManager) handleEvent(ev UpdateEvent) {
 
 	protocolMap := m.mappings[ev.Protocol]
 	old, exists := protocolMap[ev.InnerAddr]
+	if ev.Remove {
+		if !exists {
+			return
+		}
+		delete(protocolMap, ev.InnerAddr)
+		m.logger.Warn("Mapping withdrawn", zap.String("protocol", ev.Protocol), zap.String("inner", ev.InnerAddr), zap.String("outer", old), zap.String("source", ev.Source))
+		if err := m.writeFile(); err != nil {
+			m.logger.Warn("Failed to write status file", zap.Error(err))
+		}
+		return
+	}
 	if exists && old == ev.OuterAddr {
 		// 未变化，跳过
 		return
 	}
 	// 更新映射
 	protocolMap[ev.InnerAddr] = ev.OuterAddr
-	m.logger.Info("Mapping updated", zap.String("protocol", ev.Protocol), zap.String("inner", ev.InnerAddr), zap.String("outer", ev.OuterAddr))
+	m.logger.Info("Mapping updated", zap.String("protocol", ev.Protocol), zap.String("inner", ev.InnerAddr), zap.String("outer", ev.OuterAddr), zap.String("source", ev.Source))
 
 	// 写入文件
 	if err := m.writeFile(); err != nil {

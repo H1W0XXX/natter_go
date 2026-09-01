@@ -16,6 +16,7 @@ package upnp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -36,18 +37,29 @@ type Client struct {
 	logger *zap.Logger
 }
 
+var carrierGradeNAT = &net.IPNet{
+	IP:   net.IPv4(100, 64, 0, 0),
+	Mask: net.CIDRMask(10, 32),
+}
+
 // Discover searches for the first IGD that exposes WANIPConnection1.
 // Typical latency < 1s。若找不到设备，返回 (nil, error)。
 func Discover(logger *zap.Logger) (*Client, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	devs, err, _ := internetgateway1.NewWANIPConnection1ClientsCtx(ctx)
+	devs, discoveryErrors, err := internetgateway1.NewWANIPConnection1ClientsCtx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("upnp discover: %w", err)
 	}
 	if len(devs) == 0 {
+		if len(discoveryErrors) != 0 {
+			return nil, fmt.Errorf("upnp discover: %w", errors.Join(discoveryErrors...))
+		}
 		return nil, fmt.Errorf("upnp discover: no IGD found")
+	}
+	if len(discoveryErrors) != 0 {
+		logger.Debug("some UPnP discovery responses were unusable", zap.Errors("errors", discoveryErrors))
 	}
 	cli := &Client{svc: devs[0], logger: logger}
 	logger.Info("UPnP IGD found", zap.String("url", devs[0].Location.String()))
@@ -65,6 +77,46 @@ func (c *Client) AddUDP(externalPort, internalPort int, internalIP string, durat
 	return c.add("UDP", externalPort, internalPort, internalIP, durationSec)
 }
 
+// ExternalIP returns the WAN address reported by the IGD. A successful SOAP
+// response does not imply that the address is publicly routable; callers
+// should check IsPublicExternalIP before treating a mapping as an Internet
+// endpoint.
+func (c *Client) ExternalIP() (net.IP, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	s, err := c.svc.GetExternalIPAddressCtx(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get UPnP external IP: %w", err)
+	}
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return nil, fmt.Errorf("invalid UPnP external IP: %q", s)
+	}
+	return ip, nil
+}
+
+// IsPublicExternalIP reports whether an IGD address can be used as a public
+// IPv4 endpoint. In particular, 100.64.0.0/10 is carrier-grade NAT space and
+// cannot be opened by a mapping on the subscriber's router.
+func IsPublicExternalIP(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil || !v4.IsGlobalUnicast() || v4.IsPrivate() || v4.IsLoopback() || v4.IsLinkLocalUnicast() || v4.IsUnspecified() {
+		return false
+	}
+	return !carrierGradeNAT.Contains(v4)
+}
+
+// DeleteTCP removes a TCP mapping previously created by this client.
+func (c *Client) DeleteTCP(externalPort int) error {
+	return c.delete("TCP", externalPort)
+}
+
+// DeleteUDP removes a UDP mapping previously created by this client.
+func (c *Client) DeleteUDP(externalPort int) error {
+	return c.delete("UDP", externalPort)
+}
+
 func (c *Client) add(proto string, ext, in int, host string, dur uint32) error {
 	if net.ParseIP(host) == nil {
 		return fmt.Errorf("invalid internal IP: %s", host)
@@ -77,5 +129,16 @@ func (c *Client) add(proto string, ext, in int, host string, dur uint32) error {
 		return fmt.Errorf("add port‑mapping (%s %d): %w", proto, ext, err)
 	}
 	c.logger.Info("UPnP port‑mapping added", zap.String("proto", proto), zap.Int("outer", ext), zap.String("inner", fmt.Sprintf("%s:%d", host, in)))
+	return nil
+}
+
+func (c *Client) delete(proto string, ext int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := c.svc.DeletePortMappingCtx(ctx, "", uint16(ext), proto); err != nil {
+		return fmt.Errorf("delete port-mapping (%s %d): %w", proto, ext, err)
+	}
+	c.logger.Info("UPnP port-mapping removed", zap.String("proto", proto), zap.Int("outer", ext))
 	return nil
 }
